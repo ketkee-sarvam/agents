@@ -980,3 +980,256 @@ async def test_connect_ws_passes_heartbeat(monkeypatch: pytest.MonkeyPatch) -> N
     await t._stop_keepalive(ws)  # type: ignore[arg-type]
 
     assert captured["heartbeat"] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Cloned voices: `svc-` saved voice IDs and inline `ref_audio` clips
+# ---------------------------------------------------------------------------
+
+_CLONE_REST = "https://api.sarvam.ai/voices/clone"
+_CLONE_WS = "wss://api.sarvam.ai/voices/clone/ws"
+_REF = b"RIFF-reference-clip"
+
+
+@pytest.mark.parametrize(
+    ("speaker", "ref_audio", "expected"),
+    [
+        ("svc-1b2c", None, True),
+        ("shubh", None, False),
+        (None, None, False),
+        ("shubh", _REF, True),
+        ("svc-1b2c", _REF, True),
+    ],
+)
+def test_is_cloned_voice(speaker: str | None, ref_audio: bytes | None, expected: bool) -> None:
+    assert sarvam_tts._is_cloned_voice(speaker, ref_audio) is expected
+
+
+def test_clone_endpoints_follow_the_base_url_and_keep_proxies() -> None:
+    assert sarvam_tts._clone_rest_url(sarvam_tts.SARVAM_TTS_BASE_URL) == _CLONE_REST
+    assert sarvam_tts._clone_ws_url(sarvam_tts.SARVAM_TTS_WS_URL) == _CLONE_WS
+    # the v4-flash websocket path carries /v2, which the clone endpoint does not
+    assert sarvam_tts._clone_ws_url("wss://api.sarvam.ai/text-to-speech/ws/v2") == _CLONE_WS
+    assert (
+        sarvam_tts._clone_rest_url("https://proxy.test/text-to-speech")
+        == "https://proxy.test/voices/clone"
+    )
+    assert (
+        sarvam_tts._clone_ws_url("wss://proxy.test/text-to-speech/ws/v2")
+        == "wss://proxy.test/voices/clone/ws"
+    )
+
+
+def test_saved_voice_uses_the_clone_websocket_and_skips_the_stock_speaker_check() -> None:
+    tts = _make_tts(model="bulbul:v4-flash", speaker="svc-1b2c")
+
+    assert tts._opts.uses_voice_cloning
+    assert sarvam_tts._websocket_url(tts._opts) == f"{_CLONE_WS}?send_completion_event=True"
+
+
+def test_ref_audio_is_the_voice_and_wins_over_a_stock_speaker(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
+        tts = _make_tts(model="bulbul:v3", speaker="shubh", ref_audio=_REF)
+
+    assert tts._opts.uses_voice_cloning
+    assert tts._opts.ref_audio == _REF
+    assert any("ref_audio" in r.getMessage() for r in caplog.records)
+
+
+def test_ref_audio_without_a_speaker_gets_no_stock_default() -> None:
+    tts = _make_tts(ref_audio=_REF)
+
+    assert tts._opts.speaker is None
+    assert tts._opts.uses_voice_cloning
+
+
+def test_empty_ref_audio_is_rejected() -> None:
+    with pytest.raises(ValueError, match="ref_audio cannot be empty"):
+        _make_tts(ref_audio=b"")
+
+
+def test_clone_request_fields_map_the_stock_payload() -> None:
+    tts = _make_tts(model="bulbul:v4-flash", speaker="svc-1b2c", target_language_code="hi-IN")
+    payload: dict[str, object] = {
+        "target_language_code": "hi-IN",
+        "text": "Namaste",
+        "speaker": "svc-1b2c",
+        "pace": 1.0,
+        "speech_sample_rate": 24000,
+        "model": "bulbul:v4-flash",
+        "output_audio_bitrate": None,
+        "output_audio_codec": "mp3",
+        "pitch": 0.0,
+        "enable_preprocessing": False,
+    }
+
+    assert sarvam_tts._clone_request_fields(payload, tts._opts) == {
+        "language_code": "hi-IN",
+        "text": "Namaste",
+        "pace": "1.0",
+        "speech_sample_rate": "24000",
+        "model": "bulbul:v4-flash",
+        "output_audio_codec": "mp3",
+        "pitch": "0.0",
+        "enable_preprocessing": "false",
+        "voice_id": "svc-1b2c",
+    }
+
+
+def test_clone_request_fields_send_the_reference_clip_as_bytes() -> None:
+    tts = _make_tts(model="bulbul:v3", ref_audio=_REF, target_language_code="en-IN")
+    payload: dict[str, object] = {
+        "target_language_code": "en-IN",
+        "text": "hi",
+        "speaker": None,
+    }
+
+    assert sarvam_tts._clone_request_fields(payload, tts._opts) == {
+        "language_code": "en-IN",
+        "text": "hi",
+        "ref_audio": _REF,
+    }
+
+
+def test_switching_between_stock_and_cloned_voices_reconnects_only_on_route_change() -> None:
+    tts = _make_tts(model="bulbul:v3", speaker="shubh")
+    invalidated: list[bool] = []
+    tts._pool.invalidate = lambda: invalidated.append(True)  # type: ignore[method-assign]
+
+    tts.update_options(speaker="svc-a")  # stock -> cloned changes the endpoint
+    assert invalidated == [True]
+
+    tts.update_options(speaker="svc-b")  # cloned -> cloned: the voice rides in the config frame
+    assert invalidated == [True]
+
+    tts.update_options(speaker="shubh")  # cloned -> stock changes the endpoint again
+    assert invalidated == [True, True]
+
+
+class _FakeHTTPResponse:
+    status = 200
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    async def __aenter__(self) -> _FakeHTTPResponse:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def json(self) -> dict[str, Any]:
+        return self._payload
+
+    async def text(self) -> str:
+        return json.dumps(self._payload)
+
+
+class _FakeHTTPSession:
+    """Records each POST and answers with a fixed JSON body."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, **kwargs: Any) -> _FakeHTTPResponse:
+        self.calls.append(kwargs)
+        return _FakeHTTPResponse(self._payload)
+
+
+def _rest_stream(tts: sarvam_tts.TTS, text: str) -> sarvam_tts.ChunkedStream:
+    """A ChunkedStream carrying what `_run` reads, without the task `__init__` starts."""
+    stream = object.__new__(sarvam_tts.ChunkedStream)
+    stream._tts = tts
+    stream._opts = replace(tts._opts)
+    stream._conn_options = APIConnectOptions(max_retry=0, timeout=5.0)
+    stream._input_text = text
+    return stream
+
+
+def _form_fields(form: aiohttp.FormData) -> dict[str, Any]:
+    # aiohttp keeps the (options, headers, value) triple per field; reading it is the only
+    # way to see what a multipart body will carry without sending it.
+    return {options["name"]: value for options, _headers, value in form._fields}  # type: ignore[attr-defined]
+
+
+async def test_saved_voice_rest_request_is_multipart_to_the_clone_endpoint() -> None:
+    tts = _make_tts(model="bulbul:v4-flash", speaker="svc-1b2c", target_language_code="hi-IN")
+    http = _FakeHTTPSession({"request_id": "r1", "audio_b64": base64.b64encode(b"AUDIO").decode()})
+    tts._session = http  # type: ignore[assignment]
+    emitter = MagicMock(spec=AudioEmitter)
+
+    await _rest_stream(tts, "Namaste")._run(emitter)  # type: ignore[arg-type]
+
+    (call,) = http.calls
+    assert call["url"] == _CLONE_REST
+    assert "json" not in call
+    assert "Content-Type" not in call["headers"]
+    fields = _form_fields(call["data"])
+    assert (fields["text"], fields["voice_id"], fields["language_code"]) == (
+        "Namaste",
+        "svc-1b2c",
+        "hi-IN",
+    )
+    assert "speaker" not in fields and "target_language_code" not in fields
+    emitter.push.assert_called_once_with(b"AUDIO")
+
+
+async def test_reference_clip_rest_request_sends_the_clip_as_a_file_part() -> None:
+    tts = _make_tts(model="bulbul:v3", ref_audio=_REF, target_language_code="en-IN")
+    http = _FakeHTTPSession({"request_id": "r2", "audio_b64": base64.b64encode(b"AUDIO").decode()})
+    tts._session = http  # type: ignore[assignment]
+
+    await _rest_stream(tts, "hello")._run(MagicMock(spec=AudioEmitter))  # type: ignore[arg-type]
+
+    (call,) = http.calls
+    assert call["url"] == _CLONE_REST
+    fields = _form_fields(call["data"])
+    assert fields["ref_audio"] == _REF
+    assert "voice_id" not in fields
+
+
+async def test_stock_voice_rest_request_is_unchanged() -> None:
+    tts = _make_tts(model="bulbul:v3", speaker="shubh")
+    http = _FakeHTTPSession({"request_id": "r3", "audios": [base64.b64encode(b"AUDIO").decode()]})
+    tts._session = http  # type: ignore[assignment]
+    emitter = MagicMock(spec=AudioEmitter)
+
+    await _rest_stream(tts, "hello")._run(emitter)  # type: ignore[arg-type]
+
+    (call,) = http.calls
+    assert call["url"] == sarvam_tts.SARVAM_TTS_BASE_URL
+    assert call["json"]["speaker"] == "shubh"
+    assert call["headers"]["Content-Type"] == "application/json"
+    emitter.push.assert_called_once_with(b"AUDIO")
+
+
+async def test_saved_voice_ws_config_names_the_voice_instead_of_a_speaker() -> None:
+    ws = _FakeWS([_AUDIO, _FINAL])
+    stream = await _run_on(ws, model="bulbul:v4-flash", speaker="svc-1b2c")
+    await stream._tts._stop_keepalive(ws)  # type: ignore[arg-type]
+
+    data = ws.sent[0]["data"]
+    assert data["voice_id"] == "svc-1b2c"
+    assert "speaker" not in data and "ref_audio" not in data
+
+
+async def test_reference_clip_ws_config_sends_the_clip_but_logs_only_its_size(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = _FakeWS([_AUDIO, _FINAL])
+    with caplog.at_level(logging.DEBUG, logger=sarvam_tts.logger.name):
+        stream = await _run_on(ws, ref_audio=_REF)
+    await stream._tts._stop_keepalive(ws)  # type: ignore[arg-type]
+
+    encoded = base64.b64encode(_REF).decode()
+    data = ws.sent[0]["data"]
+    assert data["ref_audio"] == encoded
+    assert "speaker" not in data
+
+    (record,) = [r for r in caplog.records if r.getMessage() == "sending TTS config"]
+    logged = record.__dict__["lk.pii.config"]["data"]
+    assert logged["ref_audio"] == f"<{len(_REF)} bytes>"
+    assert encoded not in repr(record.__dict__)

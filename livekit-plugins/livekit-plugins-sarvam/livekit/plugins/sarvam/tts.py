@@ -62,6 +62,12 @@ USER_AGENT = f"Livekit/{livekit_version} Python/{platform.python_version()}"
 SARVAM_TTS_BASE_URL = "https://api.sarvam.ai/text-to-speech"
 SARVAM_TTS_WS_URL = "wss://api.sarvam.ai/text-to-speech/ws"
 
+# Voice cloning endpoints. A cloned voice is routed here instead of to the stock TTS endpoints.
+SARVAM_VC_BASE_URL = "https://api.sarvam.ai/voices/clone"
+SARVAM_VC_WS_URL = "wss://api.sarvam.ai/voices/clone/ws"
+# A speaker with this prefix is a saved cloned voice ID (svc-...), not a stock speaker name.
+_CLONED_VOICE_PREFIX = "svc-"
+
 # Sarvam TTS WebSocket connections idle out after 60 seconds. We defend against
 # this on two layers:
 #
@@ -169,6 +175,60 @@ class ConnectionState(enum.Enum):
     CONNECTING = "connecting"
     CONNECTED = "connected"
     FAILED = "failed"
+
+
+def _is_cloned_voice(speaker: str | None, ref_audio: bytes | None) -> bool:
+    """Whether a request should use the voice cloning endpoints.
+
+    A reference clip wins over a saved voice ID. The cloning API accepts exactly one of the
+    two, so sending both would be rejected.
+    """
+    if ref_audio is not None:
+        return True
+    return speaker is not None and speaker.startswith(_CLONED_VOICE_PREFIX)
+
+
+def _clone_rest_url(base_url: str) -> str:
+    """The cloning REST endpoint that matches a stock base URL (a proxy keeps its own host)."""
+    if base_url == SARVAM_TTS_BASE_URL:
+        return SARVAM_VC_BASE_URL
+    return f"{base_url.rstrip('/').removesuffix('/text-to-speech')}/voices/clone"
+
+
+def _clone_ws_url(ws_url: str) -> str:
+    """The cloning websocket endpoint that matches a stock websocket URL."""
+    if ws_url == SARVAM_TTS_WS_URL:
+        return SARVAM_VC_WS_URL
+    base = ws_url.rstrip("/").removesuffix("/v2").removesuffix("/text-to-speech/ws")
+    return f"{base}/voices/clone/ws"
+
+
+def _clone_request_fields(payload: dict[str, object], opts: SarvamTTSOptions) -> dict[str, Any]:
+    """Form fields for POST /voices/clone, built from the stock request payload.
+
+    The cloning endpoint reads multipart form fields, not JSON. ``speaker`` becomes
+    ``voice_id`` (or the ``ref_audio`` clip), and ``target_language_code`` becomes
+    ``language_code``. Every other field is passed through unchanged. The cloning API ignores
+    the fields it does not read.
+    """
+    fields: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key == "speaker" or value is None:
+            continue
+        name = "language_code" if key == "target_language_code" else key
+        fields[name] = _form_value(value)
+    if opts.ref_audio is not None:
+        fields["ref_audio"] = opts.ref_audio
+    else:
+        fields["voice_id"] = str(opts.speaker)
+    return fields
+
+
+def _form_value(value: object) -> str:
+    """Encode a payload value as a form field. Booleans become lowercase ``true``/``false``."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
 def validate_model_speaker_compatibility(model: str, speaker: str) -> bool:
@@ -332,6 +392,13 @@ class SarvamTTSOptions:
     word_tokenizer: tokenize.tokenizer.SentenceTokenizer | None = None
     send_completion_event: bool = True
     output_audio_codec: str = "mp3"
+    # Reference clip for instant cloning. When set, the voice cloning endpoints are used.
+    ref_audio: bytes | None = None
+
+    @property
+    def uses_voice_cloning(self) -> bool:
+        """Whether requests go to the voice cloning endpoints instead of the stock TTS ones."""
+        return _is_cloned_voice(self.speaker, self.ref_audio)
 
 
 # Streaming bulbul:v4-flash rejects the higher REST sample rates, and OPUS narrows it further.
@@ -353,6 +420,10 @@ def _model_extra_fields(opts: SarvamTTSOptions) -> dict[str, object]:
 
 def _websocket_url(opts: SarvamTTSOptions) -> str:
     """Build the TTS websocket URL, validating the stream-only limits of bulbul:v4-flash."""
+
+    if opts.uses_voice_cloning:
+        # The cloning websocket takes no model and no /v2 path; the stock limits do not apply.
+        return f"{_clone_ws_url(opts.ws_url)}?send_completion_event={opts.send_completion_event}"
 
     url = opts.ws_url
     if opts.model == "bulbul:v4-flash":
@@ -429,6 +500,12 @@ class TTS(tts.TTS):
         ws_url: WebSocket endpoint URL
         http_session: Optional aiohttp session to use
         output_audio_codec: Optionally choose the output codec format (mp3)
+        ref_audio: Reference clip (bytes) for instant voice cloning. When set, the voice
+            cloning endpoints are used and this clip is the voice, so ``speaker`` is ignored.
+            Use a saved cloned voice instead by passing its ``svc-...`` ID as ``speaker``.
+            Stock-only options (``model``, ``pitch``, ``loudness``, ``temperature``,
+            ``enable_preprocessing``, ``dict_id``) are still sent; the cloning API ignores the
+            ones it does not read.
         **kwargs: Catches arguments earlier versions accepted (``enable_cached_responses``).
             A warning is logged and the value is ignored.
     """
@@ -456,6 +533,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         send_completion_event: bool = True,
         output_audio_codec: str = "mp3",
+        ref_audio: bytes | None = None,
         **kwargs: Any,
     ) -> None:
         _check_deprecated_args(kwargs, caller="TTS.__init__")
@@ -484,7 +562,17 @@ class TTS(tts.TTS):
         pitch = 0.0 if pitch is None else pitch
         loudness = 1.0 if loudness is None else loudness
         enable_preprocessing = bool(enable_preprocessing)
-        if speaker is None:
+        if ref_audio is not None:
+            if not ref_audio:
+                raise ValueError("ref_audio cannot be empty")
+            ref_audio = bytes(ref_audio)
+            if speaker is not None and not speaker.startswith(_CLONED_VOICE_PREFIX):
+                logger.warning(
+                    "ignoring speaker because ref_audio is set; the reference clip is the voice",
+                    extra={"speaker": speaker},
+                )
+        if speaker is None and ref_audio is None:
+            # A reference clip is the voice, so the stock default speaker must not be sent.
             speaker = "shubh_en_narration_gentle" if model == "bulbul:v4-flash" else "shubh"
 
         # Validate parameter ranges
@@ -509,8 +597,12 @@ class TTS(tts.TTS):
                 f"output_audio_codec must be one of {','.join(sorted(ALLOWED_OUTPUT_AUDIO_CODECS))}"
             )
 
-        # Validate model-speaker compatibility
-        if not validate_model_speaker_compatibility(model, speaker):
+        # Validate model-speaker compatibility. Cloned voices are not stock speakers, so skip it.
+        if (
+            speaker is not None
+            and not _is_cloned_voice(speaker, ref_audio)
+            and not validate_model_speaker_compatibility(model, speaker)
+        ):
             compatible_speakers = MODEL_SPEAKER_COMPATIBILITY.get(model, {}).get("all", [])
             raise ValueError(
                 f"Speaker '{speaker}' is not compatible with model '{model}'. "
@@ -540,6 +632,7 @@ class TTS(tts.TTS):
             word_tokenizer=word_tokenizer,
             send_completion_event=send_completion_event,
             output_audio_codec=output_audio_codec,
+            ref_audio=ref_audio,
         )
         self._session = http_session
         self._streams = weakref.WeakSet[SynthesizeStream]()
@@ -725,6 +818,7 @@ class TTS(tts.TTS):
         dict_id: str | None = None,
         send_completion_event: bool | None = None,
         output_audio_codec: str | None = None,
+        ref_audio: bytes | None = None,
         **kwargs: Any,
     ) -> None:
         """Update TTS options with validation.
@@ -799,11 +893,19 @@ class TTS(tts.TTS):
                 )
             opts.output_audio_codec = output_audio_codec
 
+        if ref_audio is not None:
+            if not ref_audio:
+                raise ValueError("ref_audio cannot be empty")
+            opts.ref_audio = bytes(ref_audio)
+
         # Re-check every model-dependent limit against the resulting model, not just
         # the arguments this call passed: the v4-flash speaker catalogue and bounds
         # are disjoint from v3's, so a bare model switch can invalidate stored values.
-        if opts.speaker is not None and not validate_model_speaker_compatibility(
-            opts.model, opts.speaker
+        # Cloned voices are not stock speakers, so the catalogue does not apply to them.
+        if (
+            opts.speaker is not None
+            and not opts.uses_voice_cloning
+            and not validate_model_speaker_compatibility(opts.model, opts.speaker)
         ):
             compatible_speakers = MODEL_SPEAKER_COMPATIBILITY.get(opts.model, {}).get("all", [])
             raise ValueError(
@@ -822,11 +924,13 @@ class TTS(tts.TTS):
         )
 
         # model and send_completion_event are pinned in the handshake URL (and v4-flash
-        # is served on a different path), so a pooled socket would keep synthesising
-        # with the previous ones. Retire them; checked-out streams finish untouched.
-        reconnect = (opts.model, opts.send_completion_event) != (
+        # is served on a different path), and a cloned voice uses a different endpoint
+        # altogether, so a pooled socket would keep synthesising with the previous ones.
+        # Retire them; checked-out streams finish untouched.
+        reconnect = (opts.model, opts.send_completion_event, opts.uses_voice_cloning) != (
             self._opts.model,
             self._opts.send_completion_event,
+            self._opts.uses_voice_cloning,
         )
         self._opts = opts
         if reconnect:
@@ -886,19 +990,33 @@ class ChunkedStream(tts.ChunkedStream):
         payload.update(_model_extra_fields(self._opts))
         headers = {
             "api-subscription-key": self._opts.api_key,
-            "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
         }
+        cloned = self._opts.uses_voice_cloning
+        url = self._opts.base_url
+        if cloned:
+            # The cloning endpoint takes a multipart form. aiohttp sets its Content-Type.
+            url = _clone_rest_url(self._opts.base_url)
+            form = aiohttp.FormData()
+            for name, value in _clone_request_fields(payload, self._opts).items():
+                if isinstance(value, bytes):
+                    form.add_field(name, value, filename="reference.wav", content_type="audio/wav")
+                else:
+                    form.add_field(name, value)
+            body: dict[str, Any] = {"data": form}
+        else:
+            headers["Content-Type"] = "application/json"
+            body = {"json": payload}
         mime_type = _codec_to_mime_type(self._opts.output_audio_codec)
         try:
             async with self._tts._ensure_session().post(
-                url=self._opts.base_url,
-                json=payload,
+                url=url,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(
                     total=self._conn_options.timeout,
                     sock_connect=self._conn_options.timeout,
                 ),
+                **body,
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
@@ -910,7 +1028,12 @@ class ChunkedStream(tts.ChunkedStream):
 
                 response_json = await res.json()
                 request_id = response_json.get("request_id", "")
-                audios = response_json.get("audios", [])
+                if cloned:
+                    # The cloning endpoint returns one clip as base64 in audio_b64.
+                    clip = response_json.get("audio_b64") or response_json.get("audio")
+                    audios = [clip] if clip else []
+                else:
+                    audios = response_json.get("audios", [])
                 if not audios or not isinstance(audios, list):
                     raise APIConnectionError("Sarvam TTS API response invalid: no audio data")
 
@@ -1043,11 +1166,25 @@ class SynthesizeStream(tts.SynthesizeStream):
                     "max_chunk_length": self._opts.max_chunk_length,
                 }
                 data.update(_model_extra_fields(self._opts))
+                if self._opts.uses_voice_cloning:
+                    # The cloning config names the voice by ID, or carries the clip inline.
+                    data.pop("speaker", None)
+                    if self._opts.ref_audio is not None:
+                        data["ref_audio"] = base64.b64encode(self._opts.ref_audio).decode("ascii")
+                    else:
+                        data["voice_id"] = self._opts.speaker
                 config_msg = {"type": "config", "data": data}
+                # The reference clip is personal and large, so the log records its size only.
+                log_data = data
+                if "ref_audio" in data and self._opts.ref_audio is not None:
+                    log_data = {**data, "ref_audio": f"<{len(self._opts.ref_audio)} bytes>"}
                 logger.debug(
                     "sending TTS config",
-                    # carries speaker and dict_id, so it is tagged for redaction
-                    extra={**self._build_log_context(), "lk.pii.config": config_msg},
+                    # carries speaker, voice_id and dict_id, so it is tagged for redaction
+                    extra={
+                        **self._build_log_context(),
+                        "lk.pii.config": {"type": "config", "data": log_data},
+                    },
                 )
                 await ws.send_str(json.dumps(config_msg))
                 input_sent_event.set()
